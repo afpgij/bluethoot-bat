@@ -6,7 +6,7 @@ Consulta la batería de tus dispositivos desde el área de notificación de Wind
 
 ## Instalación en Windows x64
 
-[Descargar Batería inalámbrica 1.5.0 para Windows x64](https://github.com/afpgij/bluethoot-bat/raw/refs/heads/main/instalador/BateriaBluetooth-1.5.0.msi)
+[Descargar Batería inalámbrica 1.5.1 para Windows x64](https://github.com/afpgij/bluethoot-bat/raw/refs/heads/main/instalador/BateriaBluetooth-1.5.1.msi)
 
 Ejecuta el MSI y abre **Batería inalámbrica** desde el Escritorio o el menú Inicio. Si el icono queda oculto, arrástralo desde la flecha de la bandeja hasta el reloj.
 
@@ -14,7 +14,7 @@ Ejecuta el MSI y abre **Batería inalámbrica** desde el Escritorio o el menú I
 - Usa el botón derecho para acceder al menú rápido. Esc cierra el panel y **Salir** detiene el monitor.
 - Si una consulta falla, el panel indica la antigüedad de la última lectura disponible mientras el dispositivo siga detectado. El historial se guarda en memoria durante la sesión.
 
-El MSI se distribuye sin firma digital. Su SHA-256 es `4F63E2E9B9DB6DA50086328E834E8BA9468ECEB90D639293865229AB0112D534`.
+El MSI se distribuye sin firma digital. Su SHA-256 es `90B15FBE47B3E06FE4F86669EAD81CD6D6F0FF67062795C0CCA5C95CDABFD7BC`.
 
 ## Compatibilidad
 
@@ -32,3 +32,5 @@ Usa PowerShell 7 en Windows x64 con Visual Studio 2022 Build Tools, MSVC para x6
 ```
 
 El segundo comando muestra una lectura puntual de los dispositivos. Los scripts generan el ejecutable y el MSI en la raíz. La versión procede de `BateriaBluetooth.rc`. Para distribuir una actualización, aumenta la versión de ese archivo antes de compilar.
+
+Desde la versión 1.5.1, la compilación y el empaquetado se detienen si detectan en el ejecutable la ruta del proyecto o del perfil de usuario.

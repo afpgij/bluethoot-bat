@@ -7,6 +7,7 @@
 $ErrorActionPreference = 'Stop'
 $payload = Get-Item -LiteralPath $Ejecutable
 if ($payload.PSIsContainer -or $payload.Extension -ne '.exe') { throw 'Selecciona un ejecutable .exe.' }
+& "$PSScriptRoot\VerificarRutas.ps1" -Ejecutable $payload.FullName
 $info = $payload.VersionInfo
 $fileVersion = if ($info.FileVersion) {
     '{0}.{1}.{2}.{3}' -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart
