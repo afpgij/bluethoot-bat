@@ -1,0 +1,7 @@
+*.exe
+*.obj
+*.res
+*.pdb
+*.exe.manifest
+/*.msi
+.msi-*/
