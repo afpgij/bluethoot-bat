@@ -6,15 +6,16 @@ Consulta la batería de tus dispositivos desde el área de notificación de Wind
 
 ## Instalación en Windows x64
 
-[Descargar Batería inalámbrica 1.5.1 para Windows x64](https://github.com/afpgij/bluethoot-bat/raw/refs/heads/main/instalador/BateriaBluetooth-1.5.1.msi)
+[Descargar Batería inalámbrica 1.6.0 para Windows x64](https://github.com/afpgij/bluethoot-bat/raw/refs/heads/main/instalador/BateriaBluetooth-1.6.0.msi)
 
 Ejecuta el MSI y abre **Batería inalámbrica** desde el Escritorio o el menú Inicio. Si el icono queda oculto, arrástralo desde la flecha de la bandeja hasta el reloj.
 
 - Haz clic en el icono para ver los dispositivos, actualizar la lectura o activar **Iniciar con Windows** para tu cuenta.
 - Usa el botón derecho para acceder al menú rápido. Esc cierra el panel y **Salir** detiene el monitor.
+- Si la batería baja del **25 %**, el número de la bandeja se vuelve rojo y Windows recibe un aviso silencioso. Durante la sesión, el monitor vuelve a avisar para ese dispositivo cuando recupera al menos el 25 % y baja de nuevo.
 - Si una consulta falla, el panel indica la antigüedad de la última lectura disponible mientras el dispositivo siga detectado. El historial se guarda en memoria durante la sesión.
 
-El MSI se distribuye sin firma digital. Su SHA-256 es `90B15FBE47B3E06FE4F86669EAD81CD6D6F0FF67062795C0CCA5C95CDABFD7BC`.
+El MSI se distribuye sin firma digital. Su SHA-256 es `5073364359DDED5C3A8A490C4042F366170787F91316DCE434F02B2CE5433D4E`.
 
 ## Compatibilidad
 

@@ -26,6 +26,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace winrt;
@@ -118,6 +119,31 @@ struct Device
     std::wstring previousCharge;
 };
 
+constexpr int lowBatteryThreshold = 25;
+
+struct LowBatteryAlerts
+{
+    std::unordered_set<std::wstring> notified;
+
+    std::wstring Check(std::vector<Device> const& devices)
+    {
+        std::wstring message;
+        for (auto const& device : devices)
+        {
+            if (!device.battery || !device.previousLevel.empty()) continue;
+            if (*device.battery >= lowBatteryThreshold)
+            {
+                notified.erase(device.id);
+                continue;
+            }
+            if (!notified.insert(device.id).second) continue;
+            if (!message.empty()) message += L"\n";
+            message += std::to_wstring(*device.battery) + L" % · " + device.name;
+        }
+        return message;
+    }
+};
+
 struct PanelRow
 {
     std::wstring name;
@@ -138,6 +164,7 @@ struct Status
     std::wstring previousLevel;
     bool retry{};
     std::vector<PanelRow> rows;
+    std::wstring alert;
 };
 
 struct Apartment
@@ -389,6 +416,7 @@ struct LastReading
 
 struct ReadingHistory
 {
+    LowBatteryAlerts alerts;
     std::unordered_map<std::wstring, LastReading> saved;
 
     static std::wstring Age(Clock::duration elapsed)
@@ -538,6 +566,7 @@ Status ReadStatus(HANDLE stop = nullptr, ReadingHistory* history = nullptr)
             return order == CSTR_LESS_THAN;
         });
         auto status = SummarizeDevices(devices);
+        if (history) status.alert = history->alerts.Check(devices);
         status.failed = failed;
         status.retry |= usbError || bluetoothError;
         for (auto& error : errors) status.lines.push_back(std::move(error));
@@ -554,7 +583,7 @@ Status ReadStatus(HANDLE stop = nullptr, ReadingHistory* history = nullptr)
     }
 }
 
-COLORREF IconColor()
+COLORREF TrayColor(std::optional<int> level)
 {
     DWORD light = 1;
     DWORD bytes = sizeof(light);
@@ -562,8 +591,10 @@ COLORREF IconColor()
         L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &bytes);
     HIGHCONTRASTW contrast{sizeof(contrast), 0, nullptr};
     SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0);
-    return (contrast.dwFlags & HCF_HIGHCONTRASTON) ? GetSysColor(COLOR_WINDOWTEXT)
-        : (light ? RGB(32, 32, 32) : RGB(255, 255, 255));
+    if (level && *level < lowBatteryThreshold)
+        return light ? RGB(196, 16, 32) : RGB(255, 98, 105);
+    if (contrast.dwFlags & HCF_HIGHCONTRASTON) return GetSysColor(COLOR_WINDOWTEXT);
+    return light ? RGB(32, 32, 32) : RGB(255, 255, 255);
 }
 
 HICON DrawIcon(std::optional<int> level, Charging charging, COLORREF ink)
@@ -694,7 +725,7 @@ struct Tray
 
     void Update(HWND window, bool add)
     {
-        COLORREF color = IconColor();
+        COLORREF color = TrayColor(status.lowest);
         auto charging = status.lowestCharging;
         if (charging != Charging::Charging && charging != Charging::Full) charging = Charging::Unsupported;
         auto tooltip = TrayTooltip(status);
@@ -761,6 +792,17 @@ struct Tray
             retryCount = 0;
         }
         Update(window, false);
+        if (!status.alert.empty())
+        {
+            NOTIFYICONDATAW notice{sizeof(notice)};
+            notice.hWnd = window;
+            notice.uID = 1;
+            notice.uFlags = NIF_INFO;
+            notice.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+            wcscpy_s(notice.szInfoTitle, L"Batería baja");
+            wcsncpy_s(notice.szInfo, status.alert.c_str(), _TRUNCATE);
+            Shell_NotifyIconW(NIM_MODIFY, &notice);
+        }
     }
 
     void Start(HWND window)
@@ -1125,6 +1167,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     case trayMessage:
         switch (LOWORD(lparam))
         {
+        case NIN_BALLOONUSERCLICK:
+            PostMessageW(window, tray->showMenu, 0, 0);
+            return 0;
         case NIN_SELECT:
         case NIN_KEYSELECT:
         case WM_CONTEXTMENU:

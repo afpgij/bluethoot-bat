@@ -3,8 +3,8 @@
 1 ICON "Monitor.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,5,1,0
-PRODUCTVERSION 1,5,1,0
+FILEVERSION 1,6,0,0
+PRODUCTVERSION 1,6,0,0
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32
@@ -15,11 +15,11 @@ BEGIN
         BLOCK "0c0a04b0"
         BEGIN
             VALUE "FileDescription", "Monitor de batería inalámbrica"
-            VALUE "FileVersion", "1.5.1.0"
+            VALUE "FileVersion", "1.6.0.0"
             VALUE "InternalName", "BateriaBluetooth"
             VALUE "OriginalFilename", "BateriaBluetooth.exe"
             VALUE "ProductName", "Monitor de batería inalámbrica"
-            VALUE "ProductVersion", "1.5.1.0"
+            VALUE "ProductVersion", "1.6.0.0"
         END
     END
     BLOCK "VarFileInfo"
