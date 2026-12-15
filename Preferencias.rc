@@ -1,0 +1,18 @@
+#include <windows.h>
+102 DIALOGEX 0, 0, 262, 156
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Preferencias de batería"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Batería que se muestra en la &bandeja", -1, 10, 9, 242, 11
+    COMBOBOX 1201, 10, 22, 242, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    GROUPBOX "Avisos de batería baja", -1, 10, 47, 242, 72
+    LTEXT "&Dispositivo", -1, 20, 62, 56, 11
+    COMBOBOX 1202, 78, 59, 164, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Avisar por &debajo del", -1, 20, 84, 84, 12
+    EDITTEXT 1203, 106, 81, 32, 15, ES_NUMBER | ES_RIGHT | WS_TABSTOP
+    LTEXT "%", -1, 142, 84, 14, 11
+    LTEXT "De 1 a 100 %. El valor predeterminado es 25 %.", -1, 20, 101, 222, 11
+    DEFPUSHBUTTON "&Guardar", IDOK, 123, 128, 62, 18
+    PUSHBUTTON "Cancelar", IDCANCEL, 190, 128, 62, 18
+END

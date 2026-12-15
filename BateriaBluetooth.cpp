@@ -51,6 +51,10 @@ constexpr wchar_t windowClass[] = L"BateriaBluetooth-D788ADB4";
 constexpr wchar_t showMenuName[] = L"BateriaBluetooth.ShowMenu-D788ADB4";
 constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT resultMessage = WM_APP + 2;
+constexpr UINT devicesChangedMessage = WM_APP + 3;
+constexpr UINT preferencesCommand = 1005;
+constexpr UINT elapsedControl = 1006;
+constexpr UINT_PTR elapsedTimer = 4;
 constexpr UINT refreshCommand = 1;
 constexpr UINT exitCommand = 2;
 constexpr UINT startupCommand = 1004;
@@ -109,6 +113,9 @@ wchar_t const* ChargingText(Charging charging)
     }
 }
 
+enum class Link { Unknown, Connected, Disconnected };
+using Clock = std::chrono::steady_clock;
+
 struct Device
 {
     std::wstring name;
@@ -117,31 +124,10 @@ struct Device
     std::wstring id;
     std::wstring previousLevel;
     std::wstring previousCharge;
-};
-
-constexpr int lowBatteryThreshold = 25;
-
-struct LowBatteryAlerts
-{
-    std::unordered_set<std::wstring> notified;
-
-    std::wstring Check(std::vector<Device> const& devices)
-    {
-        std::wstring message;
-        for (auto const& device : devices)
-        {
-            if (!device.battery || !device.previousLevel.empty()) continue;
-            if (*device.battery >= lowBatteryThreshold)
-            {
-                notified.erase(device.id);
-                continue;
-            }
-            if (!notified.insert(device.id).second) continue;
-            if (!message.empty()) message += L"\n";
-            message += std::to_wstring(*device.battery) + L" % · " + device.name;
-        }
-        return message;
-    }
+    Link link{Link::Unknown};
+    bool deferred{};
+    int threshold{25};
+    std::optional<Clock::time_point> levelTime;
 };
 
 struct PanelRow
@@ -151,20 +137,74 @@ struct PanelRow
     std::optional<int> level;
     bool stale{};
     bool headset{};
+    std::wstring id;
 };
 
 struct Status
 {
 
     std::vector<std::wstring> lines;
-    std::optional<int> lowest;
+    std::optional<int> trayLevel;
     bool failed{};
-    Charging lowestCharging{Charging::Unsupported};
+    Charging trayCharging{Charging::Unsupported};
     std::wstring headsetTooltip;
     std::wstring previousLevel;
     bool retry{};
     std::vector<PanelRow> rows;
-    std::wstring alert;
+    std::wstring lowAlert;
+    std::wstring fullAlert;
+    std::wstring selectedName;
+    bool low{};
+    UINT intervalMs{30000};
+    std::optional<Clock::time_point> updatedAt;
+};
+
+#include "Preferencias.h"
+
+struct BatteryAlerts
+{
+    std::unordered_set<std::wstring> notified;
+    std::unordered_set<std::wstring> charging;
+
+    void Check(std::vector<Device> const& devices, Status& status)
+    {
+        std::erase_if(charging, [&](auto const& id) {
+            return std::none_of(devices.begin(), devices.end(), [&](auto const& d) { return d.id == id; });
+        });
+        for (auto const& device : devices)
+        {
+            if (device.link == Link::Disconnected)
+            {
+                charging.erase(device.id);
+                continue;
+            }
+
+            if (device.charging == Charging::Charging)
+                charging.insert(device.id);
+            else if (device.charging == Charging::Full)
+            {
+                if (charging.erase(device.id))
+                {
+                    if (!status.fullAlert.empty()) status.fullAlert += L"\n";
+                    status.fullAlert += device.name;
+                }
+            }
+            else if (device.charging == Charging::OnBattery)
+                charging.erase(device.id);
+
+            if (!device.battery || !device.previousLevel.empty()) continue;
+            if (*device.battery >= device.threshold)
+            {
+                notified.erase(device.id);
+                continue;
+            }
+            // Wait for a confirmed power state when the receiver is busy.
+            if (device.charging != Charging::Unsupported && device.charging != Charging::OnBattery) continue;
+            if (!notified.insert(device.id).second) continue;
+            if (!status.lowAlert.empty()) status.lowAlert += L"\n";
+            status.lowAlert += std::to_wstring(*device.battery) + L" % · " + device.name;
+        }
+    }
 };
 
 struct Apartment
@@ -268,84 +308,7 @@ std::wstring Container(DeviceInformation const& device)
     return buffer;
 }
 
-std::optional<uint8_t> ParseHeadsetReply(std::array<uint8_t, 6> const& request, uint8_t const* bytes, std::size_t length)
-{
-    if (length <= request.size() || !std::equal(request.begin(), request.end(), bytes)) return {};
-    auto value = bytes[request.size()];
-    if (request.back() == headsetBatteryCommand && value > 100) return {};
-    return value;
-}
-
-Charging DecodeCharging(std::optional<uint8_t> value)
-{
-    switch (value.value_or(0xff))
-    {
-    case 0: return Charging::OnBattery;
-    case 1: return Charging::Charging;
-    case 2: return Charging::Full;
-    default: return Charging::Unknown;
-    }
-}
-
-std::optional<uint8_t> ReadHeadsetValue(HidDevice const& hid, uint8_t command, HANDLE stop)
-{
-    try
-    {
-        if (Stopping(stop)) return {};
-        const std::array<uint8_t, 6> request{0x0c, 2, 3, 1, 0, command};
-        struct Reply
-        {
-            handle ready{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-            std::atomic<int> value{-1};
-        };
-        auto reply = std::make_shared<Reply>();
-        if (!reply->ready) throw_last_error();
-        auto subscription = hid.InputReportReceived(auto_revoke, [reply, request](auto const&, HidInputReportReceivedEventArgs const& args) noexcept
-        {
-            try
-            {
-                auto data = args.Report().Data();
-                auto value = ParseHeadsetReply(request, data.data(), data.Length());
-                if (!value) return;
-                int pending = -1;
-                if (reply->value.compare_exchange_strong(pending, *value)) SetEvent(reply->ready.get());
-            }
-            catch (hresult_error const&) {}
-        });
-        auto report = hid.CreateOutputReport(request.front());
-        auto capacity = report.Data().Capacity();
-        if (capacity < request.size()) return {};
-        Buffer data(capacity);
-        data.Length(capacity);
-        std::fill_n(data.data(), capacity, uint8_t{});
-        std::copy(request.begin(), request.end(), data.data());
-        report.Data(data);
-        Await(hid.SendOutputReportAsync(report), stop, 2s);
-        HANDLE events[]{reply->ready.get(), stop};
-        if (WaitForMultipleObjects(stop ? ARRAYSIZE(events) : 1, events, FALSE, 1500) == WAIT_OBJECT_0)
-            return static_cast<uint8_t>(reply->value.load());
-    }
-    catch (hresult_error const&) {}
-    return {};
-}
-
-void ReadHeadsets(std::vector<Device>& devices, HANDLE stop)
-{
-    auto selector = HidDevice::GetDeviceSelector(0x01c0, 1, 0x03f0, 0x06be);
-    for (auto const& entry : Await(DeviceInformation::FindAllAsync(selector), stop))
-    {
-        if (Stopping(stop)) return;
-        auto& item = devices.emplace_back(Device{L"HyperX Cloud III S Wireless (receptor USB)", {}, Charging::Unknown, std::wstring{entry.Id()}});
-        try
-        {
-            auto hid = Await(HidDevice::FromIdAsync(entry.Id(), FileAccessMode::ReadWrite), stop, 2s);
-            if (!hid) continue;
-            item.battery = ReadHeadsetValue(hid, headsetBatteryCommand, stop);
-            item.charging = DecodeCharging(ReadHeadsetValue(hid, headsetChargingCommand, stop));
-        }
-        catch (hresult_error const&) {}
-    }
-}
+#include "HyperX.h"
 
 void ReadBluetooth(std::vector<Device>& devices, std::vector<std::wstring>& errors, HANDLE stop)
 {
@@ -403,7 +366,7 @@ void ReadBluetooth(std::vector<Device>& devices, std::vector<std::wstring>& erro
     }
 }
 
-using Clock = std::chrono::steady_clock;
+
 
 struct LastReading
 {
@@ -412,11 +375,13 @@ struct LastReading
     std::optional<int> battery;
     Charging charging{Charging::Unknown};
     Clock::time_point levelTime{}, chargeTime{};
+    bool missing{};
 };
 
 struct ReadingHistory
 {
-    LowBatteryAlerts alerts;
+    BatteryAlerts alerts;
+    HeadsetPolling polling;
     std::unordered_map<std::wstring, LastReading> saved;
 
     static std::wstring Age(Clock::duration elapsed)
@@ -428,19 +393,24 @@ struct ReadingHistory
 
     void Merge(std::vector<Device>& devices, Clock::time_point now, bool bluetoothError = false, bool usbError = false)
     {
-        // A failed enumeration cannot confirm removal. A successful one can.
+        // Keep one missed enumeration, or retain history while enumeration itself fails.
+        std::unordered_set<std::wstring> missing;
         for (auto const& [id, record] : saved)
         {
-            if (!(record.headset ? usbError : bluetoothError)) continue;
-            if (std::none_of(devices.begin(), devices.end(), [&](Device const& d) { return d.id == id; }))
-                devices.push_back({record.name, {}, record.headset ? Charging::Unknown : Charging::Unsupported, id});
+            if (std::any_of(devices.begin(), devices.end(), [&](Device const& d) { return d.id == id; })) continue;
+            bool failed = record.headset ? usbError : bluetoothError;
+            if (!failed && record.missing) continue;
+            if (!failed) missing.insert(id);
+            devices.push_back({record.name, {}, record.headset ? Charging::Unknown : Charging::Unsupported, id});
         }
         std::unordered_map<std::wstring, LastReading> next;
         for (auto& device : devices)
         {
+            if (device.link == Link::Disconnected) continue;
             auto& record = next[device.id];
             auto old = saved.find(device.id);
             if (old != saved.end()) record = old->second;
+            record.missing = missing.contains(device.id);
             record.name = device.name;
             record.headset = device.charging != Charging::Unsupported;
             if (device.battery)
@@ -453,6 +423,7 @@ struct ReadingHistory
                 device.battery = record.battery;
                 device.previousLevel = Age(now - record.levelTime);
             }
+            if (record.battery) device.levelTime = record.levelTime;
             if (device.charging == Charging::Unsupported) continue;
             if (device.charging != Charging::Unknown)
             {
@@ -468,78 +439,122 @@ struct ReadingHistory
     }
 };
 
-Status SummarizeDevices(std::vector<Device> const& devices)
+UINT PollIntervalMs(Device const& device)
+{
+    if (device.link == Link::Disconnected) return 30000;
+    if (device.charging == Charging::Full) return 60000;
+    if (device.charging == Charging::Charging) return 15000;
+    if (device.battery && device.previousLevel.empty())
+    {
+        if (*device.battery < 10) return 10000;
+        if (*device.battery < 25) return 15000;
+    }
+    return 30000;
+}
+
+std::wstring ElapsedLabel(Clock::duration elapsed)
+{
+    auto seconds = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
+    if (seconds <= 0) return L"Ahora mismo";
+    if (seconds < 60) return L"Hace " + std::to_wstring(seconds) + L" s";
+    if (seconds < 3600) return L"Hace " + std::to_wstring(seconds / 60) + L" min";
+    if (seconds < 86400) return L"Hace " + std::to_wstring(seconds / 3600) + L" h";
+    auto days = seconds / 86400;
+    return L"Hace " + std::to_wstring(days) + (days == 1 ? L" día" : L" días");
+}
+
+Status SummarizeDevices(std::vector<Device> const& devices, std::wstring const& preferred = {})
 {
     Status status;
-    std::optional<Charging> headsetCharging;
-    bool mixedHeadsets{};
+    // One scan reads every device, even when the tray is pinned to just one.
+    if (!devices.empty()) status.intervalMs = 60000;
+    Device const* selected = nullptr;
     for (auto const& device : devices)
     {
-        auto description = device.battery ? std::to_wstring(*device.battery) + L" %" : L"Batería sin datos";
-        if (!device.previousLevel.empty()) description += L" (última lectura " + device.previousLevel + L")";
-        if (!device.previousLevel.empty() || device.charging == Charging::Unknown ||
-            (device.charging != Charging::Unsupported && !device.battery)) status.retry = true;
-        if (device.charging != Charging::Unsupported)
+        status.intervalMs = (std::min)(status.intervalMs, PollIntervalMs(device));
+        bool headset = device.charging != Charging::Unsupported;
+        auto name = device.name;
+        constexpr std::wstring_view suffix = L" (receptor USB)";
+        if (headset && name.ends_with(suffix)) name.resize(name.size() - suffix.size());
+        if (device.link == Link::Disconnected)
         {
-            description += L"   ·   ";
-            if (device.previousCharge.empty()) description += ChargingText(device.charging);
-            else description += L"Último estado: " + device.previousCharge;
-            if (!headsetCharging) headsetCharging = device.charging;
-            else if (*headsetCharging != device.charging) mixedHeadsets = true;
+            status.lines.push_back(device.name + L"   ·   Desconectado");
+            status.rows.push_back({name, L"Desconectado · Receptor USB detectado", {}, false, headset, device.id});
+            status.headsetTooltip = L"HyperX: Desconectado";
+            continue;
         }
-        status.lines.push_back(device.name + L"   ·   " + description);
+
+        bool stale = !device.previousLevel.empty();
+        if (!device.deferred && (stale || (headset && (!device.battery || device.charging == Charging::Unknown))))
+            status.retry = true;
+
         std::wstring detail;
-        if (!device.battery) detail = L"Batería sin datos";
-        if (!device.previousLevel.empty()) detail = L"Última lectura " + device.previousLevel;
-        if (device.charging != Charging::Unsupported)
+        if (stale) detail = L"Última lectura " + device.previousLevel;
+        else if (!device.battery) detail = L"Batería sin datos";
+        if (headset)
         {
+            std::wstring charge = device.previousCharge.empty() ? ChargingText(device.charging)
+                : L"Último estado: " + device.previousCharge;
+            if (!status.headsetTooltip.empty()) status.headsetTooltip = L"Varios HyperX · Ver panel";
+            else status.headsetTooltip = L"HyperX: " + charge;
             if (!detail.empty()) detail += L" · ";
-            if (device.previousCharge.empty()) detail += ChargingText(device.charging);
-            else detail += L"Último estado: " + device.previousCharge;
+            detail += charge;
+            if (device.link == Link::Connected && !device.battery && !stale) detail = L"Conectado · " + detail;
+            if (device.battery && !stale && device.previousCharge.empty()) detail += L" · Receptor USB";
         }
         else if (detail.empty()) detail = L"Bluetooth";
-        auto title = device.name;
-        constexpr std::wstring_view suffix = L" (receptor USB)";
-        if (device.charging != Charging::Unsupported && title.ends_with(suffix))
-        {
-            title.resize(title.size() - suffix.size());
-            detail += L" · Receptor USB";
-        }
-        status.rows.push_back({std::move(title), std::move(detail), device.battery, !device.previousLevel.empty(), device.charging != Charging::Unsupported});
+
+        auto line = name + L"   ·   ";
+        if (device.battery) line += std::to_wstring(*device.battery) + L" %   ·   ";
+        status.lines.push_back(line + detail);
+        status.rows.push_back({name, detail, device.battery, stale, headset, device.id});
         if (!device.battery) continue;
-        if (!status.lowest || *device.battery < *status.lowest)
+        if (!preferred.empty() && device.id == preferred)
         {
-            status.lowest = device.battery;
-            status.previousLevel = device.previousLevel;
-            status.lowestCharging = device.charging;
+            selected = &device;
+            status.selectedName = name;
         }
-        else if (device.battery == status.lowest)
-        {
-            if (device.previousLevel.empty()) status.previousLevel.clear();
-            if (device.charging != status.lowestCharging) status.lowestCharging = Charging::Unsupported;
-        }
+        else if (status.selectedName.empty() && (!selected ||
+            std::pair{stale, *device.battery} < std::pair{!selected->previousLevel.empty(), *selected->battery}))
+            selected = &device;
     }
-    if (devices.size() == 1 && !status.lowest) status.lowestCharging = devices.front().charging;
-    if (headsetCharging)
+
+    if (selected)
     {
-        status.headsetTooltip = L"HyperX: ";
-        status.headsetTooltip += mixedHeadsets ? L"Estados de carga distintos" : ChargingText(*headsetCharging);
+        status.updatedAt = selected->levelTime;
+        status.trayLevel = selected->battery;
+        status.previousLevel = selected->previousLevel;
+        status.trayCharging = selected->charging;
+        status.low = *selected->battery < selected->threshold;
+        if (status.selectedName.empty())
+        {
+            for (auto const& device : devices)
+            {
+                if (device.battery != selected->battery || device.previousLevel.empty() != selected->previousLevel.empty()) continue;
+                if (device.charging != selected->charging) status.trayCharging = Charging::Unsupported;
+                status.low |= *device.battery < device.threshold;
+            }
+        }
     }
-    if (devices.size() == 1 && !devices.front().previousCharge.empty())
-        status.headsetTooltip = L"HyperX · Último estado: " + devices.front().previousCharge;
+    else if (devices.size() == 1 && devices.front().link != Link::Disconnected)
+        status.trayCharging = devices.front().charging;
     return status;
 }
 
 std::wstring TrayTooltip(Status const& status)
 {
-    auto tooltip = status.lowest ? L"Batería inalámbrica · Nivel más bajo: " + std::to_wstring(*status.lowest) + L" %"
-        : L"Batería inalámbrica";
-    if (!status.previousLevel.empty()) tooltip = L"Última lectura " + status.previousLevel + L" · " + std::to_wstring(*status.lowest) + L" %";
+    std::wstring tooltip = L"Batería inalámbrica";
+    if (status.trayLevel)
+    {
+        tooltip = status.selectedName.empty() ? L"Nivel más bajo" : status.selectedName;
+        tooltip += L" · " + std::to_wstring(*status.trayLevel) + L" %";
+        if (!status.previousLevel.empty()) tooltip += L" · Última lectura " + status.previousLevel;
+    }
     if (!status.headsetTooltip.empty()) tooltip += L"\n" + status.headsetTooltip;
     return tooltip;
 }
 
-Status ReadStatus(HANDLE stop = nullptr, ReadingHistory* history = nullptr)
+Status ReadStatus(HANDLE stop = nullptr, ReadingHistory* history = nullptr, bool force = false)
 {
     try
     {
@@ -551,7 +566,8 @@ Status ReadStatus(HANDLE stop = nullptr, ReadingHistory* history = nullptr)
         if (Stopping(stop)) return {};
         try
         {
-            ReadHeadsets(devices, stop);
+            HeadsetPolling once;
+            ReadHeadsets(devices, stop, history ? history->polling : once, force);
         }
         catch (hresult_error const& error)
         {
@@ -559,16 +575,24 @@ Status ReadStatus(HANDLE stop = nullptr, ReadingHistory* history = nullptr)
             errors.push_back(std::wstring{L"Receptor USB: "} + error.message().c_str());
         }
         bool failed = devices.empty() && !errors.empty();
-        if (history) history->Merge(devices, Clock::now(), bluetoothError, usbError);
+        auto readAt = Clock::now();
+        if (history) history->Merge(devices, readAt, bluetoothError, usbError);
         std::sort(devices.begin(), devices.end(), [](Device const& a, Device const& b)
         {
             auto order = CompareStringEx(LOCALE_NAME_USER_DEFAULT, 0, a.name.c_str(), -1, b.name.c_str(), -1, nullptr, nullptr, 0);
             return order == CSTR_LESS_THAN;
         });
-        auto status = SummarizeDevices(devices);
-        if (history) status.alert = history->alerts.Check(devices);
+        BatteryPreferences prefs;
+        if (prefs.Load() != ERROR_SUCCESS) prefs = {};
+        for (auto& device : devices) device.threshold = prefs.Threshold(device.id);
+        auto status = SummarizeDevices(devices, prefs.preferred);
+        if (history) history->alerts.Check(devices, status);
         status.failed = failed;
         status.retry |= usbError || bluetoothError;
+        // A confirmed disconnection or a successful empty scan is also a fresh status.
+        if (!status.trayLevel && !status.retry && !failed &&
+            std::none_of(devices.begin(), devices.end(), [](auto const& d) { return d.deferred; }))
+            status.updatedAt = readAt;
         for (auto& error : errors) status.lines.push_back(std::move(error));
         if (status.lines.empty()) status.lines.emplace_back(noDevices);
         return status;
@@ -583,7 +607,7 @@ Status ReadStatus(HANDLE stop = nullptr, ReadingHistory* history = nullptr)
     }
 }
 
-COLORREF TrayColor(std::optional<int> level)
+COLORREF TrayColor(bool low)
 {
     DWORD light = 1;
     DWORD bytes = sizeof(light);
@@ -591,7 +615,7 @@ COLORREF TrayColor(std::optional<int> level)
         L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &bytes);
     HIGHCONTRASTW contrast{sizeof(contrast), 0, nullptr};
     SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0);
-    if (level && *level < lowBatteryThreshold)
+    if (low)
         return light ? RGB(196, 16, 32) : RGB(255, 98, 105);
     if (contrast.dwFlags & HCF_HIGHCONTRASTON) return GetSysColor(COLOR_WINDOWTEXT);
     return light ? RGB(32, 32, 32) : RGB(255, 255, 255);
@@ -698,6 +722,8 @@ void Rounded(HDC dc, RECT rect, int radius, COLORREF fill, COLORREF edge)
     SelectObject(dc, brush);
 }
 
+#include "Events.h"
+
 struct Tray
 {
     Status status{{L"Consultando dispositivos…"}, {}, false};
@@ -707,6 +733,9 @@ struct Tray
     Charging iconCharging{Charging::Unsupported};
     std::wstring lastTooltip;
     bool busy{};
+    bool editing{};
+    bool refreshQueued{};
+    std::atomic_bool forceRequest{};
     HMENU openMenu{};
     bool startupEnabled{};
     HWND panel{};
@@ -725,20 +754,20 @@ struct Tray
 
     void Update(HWND window, bool add)
     {
-        COLORREF color = TrayColor(status.lowest);
-        auto charging = status.lowestCharging;
+        COLORREF color = TrayColor(status.low);
+        auto charging = status.trayCharging;
         if (charging != Charging::Charging && charging != Charging::Full) charging = Charging::Unsupported;
         auto tooltip = TrayTooltip(status);
-        bool redraw = !icon || iconLevel != status.lowest || iconCharging != charging || iconColor != color;
+        bool redraw = !icon || iconLevel != status.trayLevel || iconCharging != charging || iconColor != color;
         if (!redraw && !add && tooltip == lastTooltip) return;
         if (redraw)
         {
-            if (HICON next = DrawIcon(status.lowest, charging, color))
+            if (HICON next = DrawIcon(status.trayLevel, charging, color))
             {
                 if (icon) DestroyIcon(icon);
                 icon = next;
                 iconColor = color;
-                iconLevel = status.lowest;
+                iconLevel = status.trayLevel;
                 iconCharging = charging;
             }
         }
@@ -778,30 +807,35 @@ struct Tray
         busy = false;
         if (openMenu) UpdateMenuLines();
         if (panel && IsWindowVisible(panel)) FillPanel();
-        if (status.retry || status.failed)
+        // Schedule just one wake-up after the scan. A retry replaces a later poll.
+        UINT delay = status.intervalMs;
+        if ((status.retry || status.failed) && retryCount < 2)
         {
-            if (retryCount < 2)
-            {
-                ++retryCount;
-                SetTimer(window, 2, retryCount == 1 ? 3000 : 12000, nullptr);
-            }
+            ++retryCount;
+            delay = (std::min)(delay, retryCount == 1 ? 3000u : 12000u);
         }
-        else
-        {
-            KillTimer(window, 2);
-            retryCount = 0;
-        }
+        else retryCount = 0;
+        if (workerAvailable) SetTimer(window, 1, delay, nullptr);
         Update(window, false);
-        if (!status.alert.empty())
+        if (!status.lowAlert.empty() || !status.fullAlert.empty())
         {
+            bool both = !status.lowAlert.empty() && !status.fullAlert.empty();
+            auto title = both ? L"Batería inalámbrica" : status.lowAlert.empty() ? L"Carga completa" : L"Batería baja";
+            auto body = both ? L"Batería baja: " + status.lowAlert + L"\nCarga completa: " + status.fullAlert
+                             : status.lowAlert.empty() ? status.fullAlert : status.lowAlert;
             NOTIFYICONDATAW notice{sizeof(notice)};
             notice.hWnd = window;
             notice.uID = 1;
             notice.uFlags = NIF_INFO;
             notice.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
-            wcscpy_s(notice.szInfoTitle, L"Batería baja");
-            wcsncpy_s(notice.szInfo, status.alert.c_str(), _TRUNCATE);
+            wcscpy_s(notice.szInfoTitle, title);
+            wcsncpy_s(notice.szInfo, body.c_str(), _TRUNCATE);
             Shell_NotifyIconW(NIM_MODIFY, &notice);
+        }
+        if (refreshQueued)
+        {
+            refreshQueued = false;
+            Refresh(window, true);
         }
     }
 
@@ -817,11 +851,13 @@ struct Tray
                 {
                     // WinRT caches activation factories across refreshes, so keep the MTA alive until exit.
                     Apartment apartment;
+                    DeviceEvents watcher;
+                    watcher.Start(window);
                     ReadingHistory history;
                     HANDLE events[]{workerStop.get(), workerRequest.get()};
                     while (WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
                     {
-                        auto result = ReadStatus(workerStop.get(), &history);
+                        auto result = ReadStatus(workerStop.get(), &history, forceRequest.exchange(false));
                         if (Stopping(workerStop.get())) break;
                         Publish(window, std::move(result));
                     }
@@ -842,12 +878,24 @@ struct Tray
         }
     }
 
-    void Refresh(HWND window)
+    void Refresh(HWND window, bool force = false)
     {
-        ShowResult(window);
-        if (busy || !workerAvailable) return;
+        if (!workerAvailable) return;
+        if (busy)
+        {
+            refreshQueued |= force;
+            return;
+        }
+        if (force) retryCount = 0;
+        forceRequest = force;
         busy = SetEvent(workerRequest.get()) != FALSE;
-        if (busy && panel) SetDlgItemTextW(panel, 1002, L"Actualizando…");
+        if (busy) KillTimer(window, 1);
+        else SetTimer(window, 1, status.intervalMs, nullptr);
+        if (busy && panel)
+        {
+            SetDlgItemTextW(panel, 1002, L"Actualizando…");
+            InvalidateRect(GetDlgItem(panel, 1002), nullptr, FALSE);
+        }
     }
 
     void Stop()
@@ -855,6 +903,25 @@ struct Tray
         if (!worker.joinable()) return;
         SetEvent(workerStop.get());
         worker.join();
+    }
+
+    void UpdateElapsed()
+    {
+        KillTimer(panel, elapsedTimer);
+        std::wstring text = busy ? L"Actualizando…" : L"Sin lectura";
+        if (status.updatedAt)
+        {
+            auto age = Clock::now() - *status.updatedAt;
+            text = ElapsedLabel(age);
+            // Only repaint the label at its next change, never poll hardware here.
+            if (IsWindowVisible(panel))
+            {
+                auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
+                UINT step = age < 60s ? 1000 : 60000;
+                SetTimer(panel, elapsedTimer, step - static_cast<UINT>(ms % step), nullptr);
+            }
+        }
+        SetDlgItemTextW(panel, elapsedControl, text.c_str());
     }
 
     void FillPanel()
@@ -891,8 +958,11 @@ struct Tray
         MoveWindow(list, Px(14), Px(52), width - Px(28), rows * rowHeight, TRUE);
         MoveWindow(GetDlgItem(panel, IDCANCEL), width-Px(46), Px(10), Px(32), Px(32), TRUE);
         MoveWindow(GetDlgItem(panel, startupCommand), Px(14), height-Px(96), width-Px(28), Px(36), TRUE);
-        MoveWindow(GetDlgItem(panel, 1002), Px(14), height-Px(49), Px(163), Px(34), TRUE);
-        MoveWindow(GetDlgItem(panel, 1003), width-Px(104), height-Px(49), Px(90), Px(34), TRUE);
+        MoveWindow(GetDlgItem(panel, 1002), Px(14), height-Px(49), Px(34), Px(34), TRUE);
+        MoveWindow(GetDlgItem(panel, elapsedControl), Px(58), height-Px(49), Px(112), Px(34), TRUE);
+        MoveWindow(GetDlgItem(panel, preferencesCommand), Px(176), height-Px(49), Px(102), Px(34), TRUE);
+        MoveWindow(GetDlgItem(panel, 1003), Px(286), height-Px(49), Px(84), Px(34), TRUE);
+        UpdateElapsed();
         RedrawWindow(panel, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
     }
 
@@ -982,7 +1052,8 @@ struct Tray
     {
         HDC dc = draw.hDC;
         RECT box = draw.rcItem;
-        bool primary = draw.CtlID == 1002;
+        bool refresh = draw.CtlID == 1002;
+        bool primary = refresh && !busy;
         bool close = draw.CtlID == IDCANCEL;
         bool hot = (draw.itemState & ODS_HOTLIGHT) || (SendMessageW(draw.hwndItem, BM_GETSTATE, 0, 0) & BST_HOT);
         bool pressed = (draw.itemState & ODS_SELECTED) != 0;
@@ -994,11 +1065,13 @@ struct Tray
         auto ink = primary ? colors.onAccent : colors.text;
         Rounded(dc, box, Px(5), fill, (primary || close) ? fill : colors.border);
         if (close) Label(dc, box, L"\uE8BB", 12, ink, FW_NORMAL, DT_CENTER, true);
+        else if (refresh) Label(dc, box, L"\uE72C", 16, busy ? colors.secondary : ink, FW_NORMAL, DT_CENTER, true);
         else
         {
             wchar_t caption[64]{};
             GetWindowTextW(draw.hwndItem, caption, ARRAYSIZE(caption));
-            Label(dc, {0, 0, Px(primary ? 42 : 38), box.bottom}, primary ? L"\uE72C" : L"\uE7E8",
+            auto glyph = draw.CtlID == preferencesCommand ? L"\uE713" : L"\uE7E8";
+            Label(dc, {0, 0, Px(32), box.bottom}, glyph,
                 14, ink, FW_NORMAL, DT_CENTER, true);
             box.left += Px(20);
             Label(dc, box, caption, 14, ink, FW_NORMAL, DT_CENTER);
@@ -1017,10 +1090,41 @@ struct Tray
         {
             SetWindowLongPtrW(dialog, DWLP_USER, lp);
             SetWindowTextW(dialog, L"Batería inalámbrica");
+            HWND tip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, nullptr,
+                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, dialog, nullptr, GetModuleHandleW(nullptr), nullptr);
+            if (tip)
+            {
+                TOOLINFOW tool{sizeof(tool)};
+                tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+                tool.hwnd = dialog;
+                tool.uId = reinterpret_cast<UINT_PTR>(GetDlgItem(dialog, 1002));
+                tool.lpszText = LPSTR_TEXTCALLBACKW;
+                SendMessageW(tip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+            }
             return TRUE;
         }
         auto self = reinterpret_cast<Tray*>(GetWindowLongPtrW(dialog, DWLP_USER));
         if (!self) return FALSE;
+        if (msg == WM_CTLCOLORSTATIC && reinterpret_cast<HWND>(lp) == GetDlgItem(dialog, elapsedControl))
+        {
+            auto dc = reinterpret_cast<HDC>(wp);
+            SetTextColor(dc, self->colors.secondary);
+            SetBkColor(dc, self->colors.background);
+            SetDCBrushColor(dc, self->colors.background);
+            return reinterpret_cast<INT_PTR>(GetStockObject(DC_BRUSH));
+        }
+        if (msg == WM_SHOWWINDOW && !wp) KillTimer(dialog, elapsedTimer);
+        if (msg == WM_TIMER && wp == elapsedTimer)
+        {
+            if (IsWindowVisible(dialog)) self->UpdateElapsed();
+            return TRUE;
+        }
+        if (msg == WM_NOTIFY && reinterpret_cast<NMHDR*>(lp)->code == TTN_GETDISPINFOW)
+        {
+            auto tip = reinterpret_cast<NMTTDISPINFOW*>(lp);
+            GetDlgItemTextW(dialog, 1002, tip->szText, ARRAYSIZE(tip->szText));
+            return TRUE;
+        }
         if (msg == WM_ERASEBKGND)
         {
             auto dc = reinterpret_cast<HDC>(wp);
@@ -1054,21 +1158,38 @@ struct Tray
         {
             HWND owner = GetWindow(dialog, GW_OWNER);
             if (LOWORD(wp) == startupCommand) { self->ToggleStartup(owner); return TRUE; }
-            if (LOWORD(wp) == 1002 || LOWORD(wp) == IDOK) { self->Refresh(owner); return TRUE; }
+            if (LOWORD(wp) == preferencesCommand) { self->Settings(owner); return TRUE; }
+            if (LOWORD(wp) == 1002 || LOWORD(wp) == IDOK) { self->Refresh(owner, true); return TRUE; }
             if (LOWORD(wp) == 1003) { PostMessageW(owner, WM_CLOSE, 0, 0); return TRUE; }
         }
         return FALSE;
     }
 
-    void OpenPanel(HWND window, POINT position)
+    void Settings(HWND window)
     {
+        if (editing) return;
+        editing = true;
+        bool reopen = panel && IsWindowVisible(panel);
+        if (reopen) ShowWindow(panel, SW_HIDE);
+        bool saved = EditPreferences(window, status.rows);
+        editing = false;
+        if (!IsWindow(window)) return;
+        if (reopen) OpenPanel(window, anchor, saved);
+        else if (saved) Refresh(window, true);
+    }
+
+    void OpenPanel(HWND window, POINT position, bool refresh = true)
+    {
+        if (editing) return;
         if (!panel)
             panel = CreateDialogParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), window, PanelProc,
                 reinterpret_cast<LPARAM>(this));
         if (!panel) { Menu(window, position); return; }
         anchor = position;
+        if (refresh) Refresh(window, true);
         FillPanel();
         ShowWindow(panel, SW_SHOW);
+        UpdateElapsed();
         SetForegroundWindow(panel);
         SendMessageW(panel, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
         SetFocus(GetDlgItem(panel, 1002));
@@ -1076,7 +1197,7 @@ struct Tray
 
     void UpdateMenuLines()
     {
-        while (GetMenuItemCount(openMenu) > 4)
+        while (GetMenuItemCount(openMenu) > 5)
             if (!RemoveMenu(openMenu, 0, MF_BYPOSITION)) break;
         UINT row = 0;
         for (auto line : status.lines)
@@ -1089,12 +1210,14 @@ struct Tray
 
     void Menu(HWND window, POINT position)
     {
-        if (openMenu) return;
+        if (openMenu || editing) return;
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
         openMenu = menu;
+        Refresh(window, true);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, refreshCommand, L"Actualizar ahora");
+        AppendMenuW(menu, MF_STRING, preferencesCommand, L"Ajustes…");
         AppendMenuW(menu, MF_STRING | (StartupEnabled() ? MF_CHECKED : MF_UNCHECKED), startupCommand, L"Iniciar con Windows");
         AppendMenuW(menu, MF_STRING, exitCommand, L"Salir");
         UpdateMenuLines();
@@ -1104,7 +1227,8 @@ struct Tray
         DestroyMenu(menu);
         openMenu = nullptr;
         PostMessageW(window, WM_NULL, 0, 0);
-        if (command == refreshCommand) Refresh(window);
+        if (command == refreshCommand) Refresh(window, true);
+        if (command == preferencesCommand) Settings(window);
         if (command == startupCommand) ToggleStartup(window);
         if (command == exitCommand) DestroyWindow(window);
     }
@@ -1152,12 +1276,22 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         tray->Update(window, true);
         tray->Start(window);
         tray->Refresh(window);
-        SetTimer(window, 1, 60000, nullptr);
         return 0;
+    case devicesChangedMessage:
+        SetTimer(window, 3, 350, nullptr);
+        return 0;
+    case WM_POWERBROADCAST:
+        if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND)
+            SetTimer(window, 3, 350, nullptr);
+        return TRUE;
     case WM_TIMER:
-        if (wparam == 2) KillTimer(window, 2);
-        else tray->retryCount = 0;
-        tray->Refresh(window);
+        if (wparam == 3)
+        {
+            KillTimer(window, 3);
+            tray->Refresh(window, true);
+            return 0;
+        }
+        if (wparam == 1) tray->Refresh(window);
         return 0;
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
@@ -1187,6 +1321,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         return 0;
     case WM_DESTROY:
         KillTimer(window, 1);
+        KillTimer(window, 3);
         tray->Remove(window);
         tray->Stop();
         PostQuitMessage(0);

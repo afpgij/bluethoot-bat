@@ -3,8 +3,8 @@
 1 ICON "Monitor.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,6,0,0
-PRODUCTVERSION 1,6,0,0
+FILEVERSION 1,8,0,0
+PRODUCTVERSION 1,8,0,0
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32
@@ -15,11 +15,11 @@ BEGIN
         BLOCK "0c0a04b0"
         BEGIN
             VALUE "FileDescription", "Monitor de batería inalámbrica"
-            VALUE "FileVersion", "1.6.0.0"
+            VALUE "FileVersion", "1.8.0.0"
             VALUE "InternalName", "BateriaBluetooth"
             VALUE "OriginalFilename", "BateriaBluetooth.exe"
             VALUE "ProductName", "Monitor de batería inalámbrica"
-            VALUE "ProductVersion", "1.6.0.0"
+            VALUE "ProductVersion", "1.8.0.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -36,7 +36,10 @@ FONT 10, "Segoe UI"
 BEGIN
     LISTBOX 1001, 0, 30, 230, 60, LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | LBS_NOSEL | WS_VSCROLL | WS_TABSTOP | NOT WS_BORDER | NOT LBS_SORT
     CONTROL "Iniciar con Windows", 1004, "Button", BS_OWNERDRAW | WS_TABSTOP, 8, 80, 200, 18
-    CONTROL "Actualizar ahora", 1002, "Button", BS_OWNERDRAW | WS_TABSTOP, 8, 94, 100, 20
+    CONTROL "Actualizar ahora", 1002, "Button", BS_OWNERDRAW | WS_TABSTOP, 8, 94, 20, 20
+    LTEXT "", 1006, 34, 94, 70, 20, SS_CENTERIMAGE | SS_NOPREFIX
+    CONTROL "Ajustes", 1005, "Button", BS_OWNERDRAW | WS_TABSTOP, 110, 94, 55, 20
     CONTROL "Salir", 1003, "Button", BS_OWNERDRAW | WS_TABSTOP, 167, 94, 55, 20
     CONTROL "Cerrar", IDCANCEL, "Button", BS_OWNERDRAW | WS_TABSTOP, 204, 4, 20, 20
 END
+#include "Preferencias.rc"
